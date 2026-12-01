@@ -37,12 +37,15 @@ falls back to the old single `rsync` run, which also prompts at most once.
 `--engine rsync` forces it. `RC_COMMANDER_DIR=/path/to/checkout` uses a local
 checkout instead of GitHub.
 
-Ekos images
------------
-Frames captured through KStars/Ekos (e.g. via tsx-ekos-bridge, which can delete
-TSX's own AutoSave copy) are backed up to images/ekos/<folder>/. Default folder:
-~/Pictures/ekos (the KStars Flatpak can only write under ~/Pictures). Override or
-add folders with --ekos-dir (repeatable). A missing default folder is skipped.
+Ekos folders
+------------
+KStars/Ekos folders are backed up to ekos/<path relative to home>/, e.g.
+~/Pictures/ekos -> ekos/Pictures/ekos/. Defaults (the KStars Flatpak can only
+write under ~/Pictures and ~/Documents):
+  ~/Pictures/ekos   captured frames (tsx-ekos-bridge can delete TSX's own
+                    AutoSave copy, so these may be the only copy)
+  ~/Documents/ekos  sequence (.esq) and scheduler job files
+--ekos-dir (repeatable) replaces the defaults. A missing default is skipped.
 """
 
 import argparse
@@ -166,23 +169,34 @@ def find_tsx_directories():
             
     return paths
 
-EKOS_DEFAULT_DIRS = ["~/Pictures/ekos"]
+EKOS_DEFAULT_DIRS = ["~/Pictures/ekos", "~/Documents/ekos"]
+
+
+def ekos_dest(p):
+    """Backup destination for an Ekos folder: ekos/<path relative to home>
+    (absolute path without the leading / if it is outside home)."""
+    p = Path(p).resolve()
+    home = Path.home().resolve()
+    rel = p.relative_to(home) if p.is_relative_to(home) else p.relative_to(p.anchor)
+    return f"ekos/{rel.as_posix()}"
 
 
 def find_ekos_directories(requested=None):
-    """Ekos capture folders to back up (existing directories only)."""
+    """Ekos folders (captures, sequences, jobs) to back up; existing directories only."""
     explicit = bool(requested)
     found = []
     for d in (requested or EKOS_DEFAULT_DIRS):
         p = Path(d).expanduser()
         if p.is_dir():
-            found.append(p)
+            if p.resolve() not in [f.resolve() for f in found]:
+                found.append(p)
         elif explicit:
             logger.warning(f"Ekos directory not found, skipping: {p}")
-    names = [p.name for p in found]
-    if len(set(names)) != len(names):
-        logger.error(f"Ekos directories must have distinct folder names (they become images/ekos/<name>): {names}")
-        sys.exit(1)
+    dests = [ekos_dest(p) for p in found]
+    for a in dests:   # nested folders would be sent twice
+        if any(b != a and b.startswith(a + "/") for b in dests):
+            logger.error(f"Ekos directories must not be nested: {[str(p) for p in found]}")
+            sys.exit(1)
     return found
 
 
@@ -273,11 +287,10 @@ def stage_for_rsync(tsx_paths, archive_path, temp_dir):
     if tsx_paths['guider']:
         (images_dir / "guider").symlink_to(tsx_paths['guider'])
 
-    if tsx_paths.get('ekos'):
-        ekos_dir = images_dir / "ekos"
-        ekos_dir.mkdir()
-        for d in tsx_paths['ekos']:
-            (ekos_dir / d.name).symlink_to(d)
+    for d in tsx_paths.get('ekos', []):
+        link = staging_dir / ekos_dest(d)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(d)
 
     if tsx_paths['calibration']:
         cal_dir = staging_dir / "calibration"
@@ -423,7 +436,7 @@ def write_profile(tsx_paths, archive_path, remote, dest_path, temp_dir, args):
     if tsx_paths['guider']:
         source(tsx_paths['guider'], "images/guider", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
     for d in tsx_paths.get('ekos', []):
-        source(d, f"images/ekos/{d.name}", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
+        source(d, ekos_dest(d), [f"filter = {_toml_list(ALWAYS_FILTER)}"])
     if tsx_paths['calibration']:
         source(tsx_paths['calibration'], f"calibration/{tsx_paths['calibration'].name}",
                [f"filter = {_toml_list(ALWAYS_FILTER)}"])
@@ -530,8 +543,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true",
                         help="build the archive and list what would be sent, transfer nothing (rsync-commander)")
     parser.add_argument("--ekos-dir", action="append", metavar="DIR",
-                        help="Ekos capture folder to back up to images/ekos/<name>; repeatable "
-                             f"(default: {', '.join(EKOS_DEFAULT_DIRS)}, if it exists)")
+                        help="KStars/Ekos folder to back up to ekos/<path relative to home>; repeatable, "
+                             f"replaces the defaults ({', '.join(EKOS_DEFAULT_DIRS)}, each if it exists)")
 
     args = parser.parse_args()
     
