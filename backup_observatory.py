@@ -36,6 +36,13 @@ If rsync-commander can't be fetched (no uv, no network to GitHub), the script
 falls back to the old single `rsync` run, which also prompts at most once.
 `--engine rsync` forces it. `RC_COMMANDER_DIR=/path/to/checkout` uses a local
 checkout instead of GitHub.
+
+Ekos images
+-----------
+Frames captured through KStars/Ekos (e.g. via tsx-ekos-bridge, which can delete
+TSX's own AutoSave copy) are backed up to images/ekos/<folder>/. Default folder:
+~/Pictures/ekos (the KStars Flatpak can only write under ~/Pictures). Override or
+add folders with --ekos-dir (repeatable). A missing default folder is skipped.
 """
 
 import argparse
@@ -159,6 +166,26 @@ def find_tsx_directories():
             
     return paths
 
+EKOS_DEFAULT_DIRS = ["~/Pictures/ekos"]
+
+
+def find_ekos_directories(requested=None):
+    """Ekos capture folders to back up (existing directories only)."""
+    explicit = bool(requested)
+    found = []
+    for d in (requested or EKOS_DEFAULT_DIRS):
+        p = Path(d).expanduser()
+        if p.is_dir():
+            found.append(p)
+        elif explicit:
+            logger.warning(f"Ekos directory not found, skipping: {p}")
+    names = [p.name for p in found]
+    if len(set(names)) != len(names):
+        logger.error(f"Ekos directories must have distinct folder names (they become images/ekos/<name>): {names}")
+        sys.exit(1)
+    return found
+
+
 def generate_system_reports(temp_dir):
     """Generate hardware and package lists."""
     logger.info("Generating system reports...")
@@ -245,7 +272,13 @@ def stage_for_rsync(tsx_paths, archive_path, temp_dir):
     
     if tsx_paths['guider']:
         (images_dir / "guider").symlink_to(tsx_paths['guider'])
-        
+
+    if tsx_paths.get('ekos'):
+        ekos_dir = images_dir / "ekos"
+        ekos_dir.mkdir()
+        for d in tsx_paths['ekos']:
+            (ekos_dir / d.name).symlink_to(d)
+
     if tsx_paths['calibration']:
         cal_dir = staging_dir / "calibration"
         cal_dir.mkdir()
@@ -389,6 +422,8 @@ def write_profile(tsx_paths, archive_path, remote, dest_path, temp_dir, args):
         logger.warning("No main imager directory found to back up.")
     if tsx_paths['guider']:
         source(tsx_paths['guider'], "images/guider", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
+    for d in tsx_paths.get('ekos', []):
+        source(d, f"images/ekos/{d.name}", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
     if tsx_paths['calibration']:
         source(tsx_paths['calibration'], f"calibration/{tsx_paths['calibration'].name}",
                [f"filter = {_toml_list(ALWAYS_FILTER)}"])
@@ -494,7 +529,10 @@ def main():
                         help="wire compression (rsync-commander; default zstd)")
     parser.add_argument("--dry-run", action="store_true",
                         help="build the archive and list what would be sent, transfer nothing (rsync-commander)")
-    
+    parser.add_argument("--ekos-dir", action="append", metavar="DIR",
+                        help="Ekos capture folder to back up to images/ekos/<name>; repeatable "
+                             f"(default: {', '.join(EKOS_DEFAULT_DIRS)}, if it exists)")
+
     args = parser.parse_args()
     
     logger.info("Initializing Observatory Backup")
@@ -514,13 +552,15 @@ def main():
         check_system_tools(check_reports=args.system_reports, need_rsync=commander is None)
     
     tsx_paths = find_tsx_directories()
-    
+    tsx_paths['ekos'] = find_ekos_directories(args.ekos_dir)
+
     if args.detect_paths:
         logger.info("--- Path Detection Results ---")
         logger.info(f"Root:   {tsx_paths['root']}")
         logger.info(f"Imager: {tsx_paths['imager']}")
         logger.info(f"Guider: {tsx_paths['guider']}")
         logger.info(f"Calibration library: {tsx_paths['calibration']}")
+        logger.info(f"Ekos:   {', '.join(str(p) for p in tsx_paths['ekos']) if tsx_paths['ekos'] else 'None'}")
         logger.info(f"Logs:   {', '.join(str(p) for p in tsx_paths['logs']) if tsx_paths['logs'] else 'None'}")
         
         if not tsx_paths['imager'] or not tsx_paths['guider']:
