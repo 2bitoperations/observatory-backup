@@ -46,6 +46,11 @@ write under ~/Pictures and ~/Documents):
                     AutoSave copy, so these may be the only copy)
   ~/Documents/ekos  sequence (.esq) and scheduler job files
 --ekos-dir (repeatable) replaces the defaults. A missing default is skipped.
+
+Also backed up when present: console/app logs (~/TheSkyX-logs, ~/kstars-logs,
+~/tsx-ekos-bridge-logs, ~/.local/state/tsx-ekos-bridge -> logs/<name>) and the
+KStars Flatpak's settings and data (-> kstars/config, kstars/data; profiles,
+optical trains, custom cities, Analyze logs; plate-solving indexes skipped).
 """
 
 import argparse
@@ -166,10 +171,39 @@ def find_tsx_directories():
         p = tsx_root / log_name
         if p.is_dir():
             paths['logs'].append(p)
-            
+    # Console/app logs outside TSX's tree (TSX/KStars/bridge launchers, bridge's own log)
+    for d in EXTRA_LOG_DIRS:
+        p = Path(d).expanduser()
+        if p.is_dir():
+            paths['logs'].append(p)
+
+    # KStars/Ekos settings and data (Flatpak): profiles, optical trains, custom cities,
+    # Analyze session logs. Destination kstars/<name>; KSTARS_EXCLUDES skipped.
+    paths['kstars'] = []
+    for d, dest in KSTARS_DIRS:
+        p = Path(d).expanduser()
+        if p.is_dir():
+            paths['kstars'].append((p, dest))
+
     return paths
 
 EKOS_DEFAULT_DIRS = ["~/Pictures/ekos", "~/Documents/ekos"]
+
+# Extra log folders -> logs/<folder name> (skipped if missing). Folder names must not clash
+# with TSX's own "Logs", "TPoint", "Guider".
+EXTRA_LOG_DIRS = [
+    "~/TheSkyX-logs",                  # theskyx-console output
+    "~/kstars-logs",                   # kstars-console output
+    "~/tsx-ekos-bridge-logs",          # tsx-bridge-console output
+    "~/.local/state/tsx-ekos-bridge",  # the bridge's detailed log (every TSX script/reply)
+]
+# KStars Flatpak settings and data -> kstars/<dest>
+KSTARS_DIRS = [
+    ("~/.var/app/org.kde.kstars/config", "config"),
+    ("~/.var/app/org.kde.kstars/data/kstars", "data"),
+]
+# Plate-solving index files (can be GBs; re-downloadable)
+KSTARS_EXCLUDES = ["astrometry"]
 
 
 def ekos_dest(p):
@@ -302,7 +336,12 @@ def stage_for_rsync(tsx_paths, archive_path, temp_dir):
         logs_dir.mkdir()
         for log_dir in tsx_paths['logs']:
             (logs_dir / log_dir.name).symlink_to(log_dir)
-            
+
+    for d, dest in tsx_paths.get('kstars', []):
+        link = staging_dir / "kstars" / dest
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(d)
+
     snapshots_dir = staging_dir / "snapshots"
     snapshots_dir.mkdir()
     (snapshots_dir / archive_path.name).symlink_to(archive_path)
@@ -335,6 +374,7 @@ def run_rsync(staging_dir, remote, dest_path):
         "--exclude", "images/main_imager/**/*Closed Loop Slews*",
         "--exclude", "images/main_imager/**/*Automated Pointing Run*",
         "--exclude", "images/main_imager/**/*Guide*",
+        *[arg for x in KSTARS_EXCLUDES for arg in ("--exclude", f"kstars/**/{x}")],
         str(staging_dir) + "/",
         remote_dest
     ]
@@ -442,6 +482,9 @@ def write_profile(tsx_paths, archive_path, remote, dest_path, temp_dir, args):
                [f"filter = {_toml_list(ALWAYS_FILTER)}"])
     for log_dir in tsx_paths['logs']:
         source(log_dir, f"logs/{log_dir.name}", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
+    for d, dest in tsx_paths.get('kstars', []):
+        source(d, f"kstars/{dest}", [f"filter = {_toml_list(ALWAYS_FILTER)}",
+                                      f"exclude = {_toml_list(KSTARS_EXCLUDES)}"])
     if archive_path:
         source(archive_path, f"snapshots/{archive_path.name}")
     profile = temp_dir / "observatory-profile.toml"
@@ -574,6 +617,7 @@ def main():
         logger.info(f"Guider: {tsx_paths['guider']}")
         logger.info(f"Calibration library: {tsx_paths['calibration']}")
         logger.info(f"Ekos:   {', '.join(str(p) for p in tsx_paths['ekos']) if tsx_paths['ekos'] else 'None'}")
+        logger.info(f"KStars: {', '.join(f'{p} -> kstars/{d}' for p, d in tsx_paths['kstars']) or 'None'}")
         logger.info(f"Logs:   {', '.join(str(p) for p in tsx_paths['logs']) if tsx_paths['logs'] else 'None'}")
         
         if not tsx_paths['imager'] or not tsx_paths['guider']:
