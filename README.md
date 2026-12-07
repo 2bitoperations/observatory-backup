@@ -4,15 +4,38 @@
 
 ## What it backs up
 
-Everything lands under `<dest-path>/<hostname>/` on the remote:
+Everything lands under `<dest-path>/<hostname>/` on the remote. The script handles
+two kinds of data differently:
+
+- **Configuration gets a new snapshot on every run.** Each run writes one
+  `snapshots/config_snapshot_<timestamp>.tar.xz`, compressed with `xz -9e`. Old
+  snapshots are never overwritten, so you can go back to any point in time. A
+  snapshot is about 0.5 MiB.
+- **Images and logs are synced as plain files.** You get the latest copy, with no
+  history.
+
+### Config snapshot contents
+
+| Archive path | Contents |
+|---|---|
+| `TheSkyX_Config/` | The whole TheSkyX data root: TPoint models (`TPoint/`), imaging system profiles, FOV indicators, locations, settings, `.ini` files. It leaves out `Camera AutoSave`, `Logs`, `Guider` and all FITS. |
+| `kstars/config/` | The KStars Flatpak's `kstarsrc` and other settings. |
+| `kstars/data/` | Ekos profiles and optical trains (`userdb.sqlite`), custom cities, FOVs and align profiles. It leaves out plate-solving indexes, downloaded catalogs, and the folders that are synced as plain files (below). |
+| `ekos/<path from home>/` | Ekos config folders. The default is `~/Documents/ekos` (sequences, scheduler jobs, scripts); `--ekos-config-dir` (repeatable) replaces it. The snapshot also picks up every `.esq`/`.esl` file anywhere under `~/Documents`. |
+| `udev_rules.d/`, reports | `/etc/udev/rules.d`. With `--system-reports`, also the `dpkg`/`lshw`/`hwinfo` reports. |
+
+No image file (FITS, XISF, camera raw) ever goes into a snapshot.
+
+### Synced as plain files
 
 | Path | Contents |
 |---|---|
 | `images/main_imager/` | Imager autosave frames, including calibration frames (darks, biases, flats). Focus runs and guide frames are excluded, plus the always-excluded folders below. |
 | `images/guider/` | Everything in the guider autosave folder: calibration frames (darks, biases, flats), manually captured guider images, and guiding logs. TheSkyX on Linux calls the folder `Autoguider`, and it doesn't autosave autoguiding-loop frames, so anything there was captured on purpose. |
-| `calibration/Image Calibration/` | TheSkyX's calibration library (master darks, biases, flats). The settings snapshot excludes FITS, so this is the only copy. |
-| `logs/{Logs,TPoint,Guider}/` | TheSkyX logs. |
-| `snapshots/tsx_settings_backup_<timestamp>.tar.xz` | TheSkyX settings (no FITS, no autosave dirs), udev rules, and with `--system-reports` the `dpkg`/`lshw`/`hwinfo` reports. |
+| `calibration/Image Calibration/` | TheSkyX's calibration library (master darks, biases, flats). |
+| `ekos/<path from home>/` | Ekos capture folders. The default is `~/Pictures/ekos`; `--ekos-dir` (repeatable) replaces it. tsx-ekos-bridge can delete TheSkyX's own AutoSave copy, so these may be the only copy. |
+| `kstars/data/{analyze,darks,defectmaps}/` | KStars Analyze session logs, dark library and defect maps. |
+| `logs/<name>/` | TheSkyX `Logs`, `TPoint` and `Guider`, plus `~/TheSkyX-logs`, `~/kstars-logs`, `~/tsx-ekos-bridge-logs` and `~/.local/state/tsx-ekos-bridge`. |
 
 **Never backed up, from any source and with either engine:** directories named
 `Automated Pointing Run NNN` (any `*pointing run*`), `Closed Loop Slews` (any
@@ -57,7 +80,7 @@ asked twice.
 # Check which directories were detected
 uv run backup_observatory.py --detect-paths
 
-# Preview what goes into the settings archive
+# Preview what goes into the config snapshot
 uv run backup_observatory.py --preview-archive
 
 # List what would be sent, transfer nothing
@@ -95,4 +118,4 @@ Under sudo, ssh uses **root's** keys and known_hosts.
 - With the classic rsync engine, the destination base directory (`--dest-path`)
   must already exist on the remote. rsync-commander creates it.
 - Files that are already up to date are verified by checksum, not re-sent. An
-  incremental run sends only new frames and the new settings snapshot.
+  incremental run sends only new frames, changed logs and the new config snapshot.

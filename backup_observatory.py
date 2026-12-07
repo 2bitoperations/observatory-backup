@@ -37,25 +37,36 @@ falls back to the old single `rsync` run, which also prompts at most once.
 `--engine rsync` forces it. `RC_COMMANDER_DIR=/path/to/checkout` uses a local
 checkout instead of GitHub.
 
-Ekos folders
-------------
-KStars/Ekos folders are backed up to ekos/<path relative to home>/, e.g.
-~/Pictures/ekos -> ekos/Pictures/ekos/. Defaults (the KStars Flatpak can only
-write under ~/Pictures and ~/Documents):
-  ~/Pictures/ekos   captured frames (tsx-ekos-bridge can delete TSX's own
-                    AutoSave copy, so these may be the only copy)
-  ~/Documents/ekos  sequence (.esq) and scheduler job files
---ekos-dir (repeatable) replaces the defaults. A missing default is skipped.
+Config snapshots vs. synced files
+---------------------------------
+Every run writes a new, never-overwritten snapshot of all configuration:
+snapshots/config_snapshot_<timestamp>.tar.xz, compressed with xz -9e. It holds
+  TheSkyX_Config/   the whole TheSkyX data root (TPoint models, profiles,
+                    settings, ...) minus Camera AutoSave, Logs, Guider and FITS
+  kstars/config/    the KStars Flatpak's kstarsrc etc.
+  kstars/data/      profiles/optical trains (userdb.sqlite), custom cities, FOVs,
+                    align profiles; minus plate-solving indexes, downloaded
+                    catalogs and the folders synced verbatim (below)
+  ekos/<path from home>/  Ekos config folders (default ~/Documents/ekos:
+                    sequences, scheduler jobs, scripts; --ekos-config-dir
+                    replaces it), plus every .esq/.esl anywhere under ~/Documents
+  udev_rules.d/, and with --system-reports the dpkg/lshw/hwinfo reports.
 
-Also backed up when present: console/app logs (~/TheSkyX-logs, ~/kstars-logs,
-~/tsx-ekos-bridge-logs, ~/.local/state/tsx-ekos-bridge -> logs/<name>) and the
-KStars Flatpak's settings and data (-> kstars/config, kstars/data; profiles,
-optical trains, custom cities, Analyze logs; plate-solving indexes skipped).
+Images and logs are synced verbatim (latest copy only, no history):
+  images/main_imager, images/guider, calibration/ (TheSkyX)
+  ekos/<path from home>/  Ekos capture folders (default ~/Pictures/ekos;
+                    tsx-ekos-bridge can delete TSX's own AutoSave copy, so these
+                    may be the only copy; --ekos-dir replaces it)
+  kstars/data/{analyze,darks,defectmaps}  Analyze logs, dark library, defect maps
+  logs/<name>       TheSkyX Logs/TPoint/Guider, ~/TheSkyX-logs, ~/kstars-logs,
+                    ~/tsx-ekos-bridge-logs, ~/.local/state/tsx-ekos-bridge
+A missing default folder is skipped.
 """
 
 import argparse
 import json
 import logging
+import lzma
 import os
 import shutil
 import socket
@@ -63,6 +74,7 @@ import subprocess
 import sys
 import tarfile
 from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 # Setup logging
@@ -177,17 +189,22 @@ def find_tsx_directories():
         if p.is_dir():
             paths['logs'].append(p)
 
-    # KStars/Ekos settings and data (Flatpak): profiles, optical trains, custom cities,
-    # Analyze session logs. Destination kstars/<name>; KSTARS_EXCLUDES skipped.
-    paths['kstars'] = []
-    for d, dest in KSTARS_DIRS:
-        p = Path(d).expanduser()
-        if p.is_dir():
-            paths['kstars'].append((p, dest))
+    # KStars (Flatpak): image/log folders synced verbatim -> kstars/data/<name>;
+    # config and data roots go into the snapshot
+    data = Path(KSTARS_DATA).expanduser()
+    paths['kstars'] = [(data / n, f"data/{n}") for n in KSTARS_DATA_VERBATIM if (data / n).is_dir()]
+    paths['kstars_config'] = [(p, arc) for p, arc in ((Path(KSTARS_CONFIG).expanduser(), "kstars/config"),
+                                                       (data, "kstars/data")) if p.is_dir()]
 
     return paths
 
-EKOS_DEFAULT_DIRS = ["~/Pictures/ekos", "~/Documents/ekos"]
+# Ekos capture folders: synced verbatim. Ekos config folders: snapshotted.
+# (The KStars Flatpak can only write under ~/Pictures and ~/Documents.)
+EKOS_DEFAULT_DIRS = ["~/Pictures/ekos"]
+EKOS_CONFIG_DEFAULT_DIRS = ["~/Documents/ekos"]
+# Ekos sequence / scheduler files found anywhere under here also go in the snapshot
+EKOS_SEQUENCE_SEARCH = "~/Documents"
+EKOS_SEQUENCE_PATTERNS = ("*.esq", "*.esl")
 
 # Extra log folders -> logs/<folder name> (skipped if missing). Folder names must not clash
 # with TSX's own "Logs", "TPoint", "Guider".
@@ -197,13 +214,21 @@ EXTRA_LOG_DIRS = [
     "~/tsx-ekos-bridge-logs",          # tsx-bridge-console output
     "~/.local/state/tsx-ekos-bridge",  # the bridge's detailed log (every TSX script/reply)
 ]
-# KStars Flatpak settings and data -> kstars/<dest>
-KSTARS_DIRS = [
-    ("~/.var/app/org.kde.kstars/config", "config"),
-    ("~/.var/app/org.kde.kstars/data/kstars", "data"),
-]
-# Plate-solving index files (can be GBs; re-downloadable)
-KSTARS_EXCLUDES = ["astrometry"]
+# KStars Flatpak settings and data
+KSTARS_CONFIG = "~/.var/app/org.kde.kstars/config"
+KSTARS_DATA = "~/.var/app/org.kde.kstars/data/kstars"
+# Data folders synced verbatim (kstars/data/<name>): Analyze session logs, dark library,
+# defect maps. Not in the snapshot.
+KSTARS_DATA_VERBATIM = ["analyze", "darks", "defectmaps"]
+# Also left out of the snapshot: plate-solving indexes (GBs, re-downloadable),
+# crash-report cache, catalogs KStars ships or downloads
+KSTARS_SNAPSHOT_SKIP = KSTARS_DATA_VERBATIM + [
+    "astrometry", ".sentry-native", "asteroids.bin", "asteroids.dat", "cometels.json.gz",
+    "dso_main.kscat"]
+
+# Never in a config snapshot (images belong to the synced folders)
+SNAPSHOT_SKIP_EXT = ('.fit', '.fits', '.fts', '.xisf', '.cr2', '.cr3', '.nef', '.arw', '.raw')
+SNAPSHOT_SKIP_NAMES = {"__pycache__", ".thumbs"}
 
 
 def ekos_dest(p):
@@ -215,11 +240,11 @@ def ekos_dest(p):
     return f"ekos/{rel.as_posix()}"
 
 
-def find_ekos_directories(requested=None):
-    """Ekos folders (captures, sequences, jobs) to back up; existing directories only."""
+def find_ekos_directories(requested=None, defaults=EKOS_DEFAULT_DIRS):
+    """Ekos folders to back up; existing directories only."""
     explicit = bool(requested)
     found = []
-    for d in (requested or EKOS_DEFAULT_DIRS):
+    for d in (requested or defaults):
         p = Path(d).expanduser()
         if p.is_dir():
             if p.resolve() not in [f.resolve() for f in found]:
@@ -250,57 +275,84 @@ def generate_system_reports(temp_dir):
         logger.error(f"Failed to generate system reports: {e}")
         sys.exit(1)
 
+def _walk_files(root, arc, skip_paths=(), skip_names=()):
+    """(file, arcname) for every file under root, minus images, SNAPSHOT_SKIP_NAMES,
+    skip_names (file or dir names), skip_paths and ALWAYS_EXCLUDE_DIRS. Sorted, so
+    similar files sit together (compresses better)."""
+    root = Path(root)
+    skip_paths = {Path(p).resolve() for p in skip_paths}
+    skip = SNAPSHOT_SKIP_NAMES | set(skip_names)
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        d = Path(dirpath)
+        dirnames[:] = sorted(
+            n for n in dirnames
+            if n not in skip and (d / n).resolve() not in skip_paths
+            and not any(fnmatchcase(n, pat) for pat in ALWAYS_EXCLUDE_DIRS))
+        for f in sorted(filenames):
+            p = d / f
+            if (f in skip or f.lower().endswith(SNAPSHOT_SKIP_EXT)
+                    or any(fnmatchcase(f, pat) for pat in ALWAYS_EXCLUDE_FILES)
+                    or not p.is_file()):
+                continue
+            out.append((p, f"{arc}/{p.relative_to(root).as_posix()}"))
+    return out
+
+
+def snapshot_entries(tsx_paths, temp_dir=None):
+    """Everything that goes into the config snapshot: list of (file, arcname)."""
+    entries = []
+    root = tsx_paths['root']
+    if root.exists():
+        # Images live in Camera AutoSave; Logs/Guider are synced verbatim. TPoint (models)
+        # is synced as a log folder too, but stays in the snapshot.
+        skip = [root / "Camera AutoSave", root / "Logs", root / "Guider"]
+        skip += [p for p in (tsx_paths['imager'], tsx_paths['guider']) if p]
+        entries += _walk_files(root, "TheSkyX_Config", skip_paths=skip)
+    for p, arc in tsx_paths.get('kstars_config', []):
+        entries += _walk_files(p, arc, skip_names=KSTARS_SNAPSHOT_SKIP)
+    for d in tsx_paths.get('ekos_config', []):
+        entries += _walk_files(d, ekos_dest(d))
+    # Loose sequence/scheduler files elsewhere under ~/Documents
+    seq_root = Path(EKOS_SEQUENCE_SEARCH).expanduser()
+    have = {p.resolve() for p, _ in entries}
+    if seq_root.is_dir():
+        for pat in EKOS_SEQUENCE_PATTERNS:
+            for p in sorted(seq_root.rglob(pat)):
+                if p.is_file() and p.resolve() not in have:
+                    have.add(p.resolve())
+                    entries.append((p, ekos_dest(p)))
+    udev = Path("/etc/udev/rules.d")
+    if udev.is_dir():
+        entries += _walk_files(udev, "udev_rules.d")
+    if temp_dir:
+        for report in ["installed_packages.txt", "lshw_report.txt", "hwinfo_report.txt"]:
+            r = temp_dir / report
+            if r.exists():
+                entries.append((r, report))
+    return entries
+
+
 def create_settings_archive(tsx_paths, temp_dir):
-    """Bundle all critical configs into a tar.xz."""
+    """A new point-in-time config snapshot (tar.xz, xz -9e) for this run."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    archive_name = f"tsx_settings_backup_{timestamp}.tar.xz"
-    archive_path = temp_dir / archive_name
-    
-    logger.info(f"Creating highly compressed settings archive: {archive_path}")
-    logger.info("This might take a moment due to xz compression...")
-    
-    exclude_paths = []
-    if tsx_paths['imager']: exclude_paths.append(tsx_paths['imager'].resolve())
-    if tsx_paths['guider']: exclude_paths.append(tsx_paths['guider'].resolve())
-    
+    archive_path = temp_dir / f"config_snapshot_{timestamp}.tar.xz"
+    entries = snapshot_entries(tsx_paths, temp_dir)
+    raw = sum(p.stat().st_size for p, _ in entries)
+    logger.info(f"Creating config snapshot {archive_path.name}: {len(entries)} files, "
+                f"{raw / (1024*1024):.1f} MiB before compression (xz -9e, may take a moment)...")
     try:
-        with tarfile.open(archive_path, "w:xz") as tar:
-            # Add TSX config
-            if tsx_paths['root'].exists():
-                logger.info(f"Adding TSX configs from {tsx_paths['root']}")
-                
-                def filter_excludes(tarinfo):
-                    if tarinfo.name.lower().endswith(('.fit', '.fits')):
-                        return None
-                    for ex in exclude_paths:
-                        try:
-                            rel_ex = ex.relative_to(tsx_paths['root'])
-                            expected_tar_name = f"TheSkyX_Config/{rel_ex}"
-                            # Exclude the directory itself or anything inside it
-                            if tarinfo.name == expected_tar_name or tarinfo.name.startswith(expected_tar_name + "/"):
-                                return None
-                        except ValueError:
-                            pass
-                    return tarinfo
-                
-                tar.add(tsx_paths['root'], arcname="TheSkyX_Config", filter=filter_excludes)
-            
-            # Add udev rules
-            udev_path = Path("/etc/udev/rules.d")
-            if udev_path.exists():
-                logger.info(f"Adding {udev_path}")
-                tar.add(udev_path, arcname="udev_rules.d")
-                
-            # Add system reports
-            for report in ["installed_packages.txt", "lshw_report.txt", "hwinfo_report.txt"]:
-                r_path = temp_dir / report
-                if r_path.exists():
-                    tar.add(r_path, arcname=report)
-                    
-        return archive_path
+        with tarfile.open(archive_path, "w:xz", preset=9 | lzma.PRESET_EXTREME) as tar:
+            for p, arc in entries:
+                try:
+                    tar.add(p, arcname=arc, recursive=False)
+                except (PermissionError, FileNotFoundError) as e:
+                    logger.warning(f"Skipping {p}: {e}")
     except Exception as e:
         logger.error(f"Failed to create archive: {e}")
         sys.exit(1)
+    logger.info(f"Snapshot is {archive_path.stat().st_size / (1024*1024):.2f} MiB.")
+    return archive_path
 
 def stage_for_rsync(tsx_paths, archive_path, temp_dir):
     """Create a symlinked structure in /tmp for a single rsync run."""
@@ -374,8 +426,7 @@ def run_rsync(staging_dir, remote, dest_path):
         "--exclude", "images/main_imager/**/*Closed Loop Slews*",
         "--exclude", "images/main_imager/**/*Automated Pointing Run*",
         "--exclude", "images/main_imager/**/*Guide*",
-        *[arg for x in KSTARS_EXCLUDES for arg in ("--exclude", f"kstars/**/{x}")],
-        str(staging_dir) + "/",
+                str(staging_dir) + "/",
         remote_dest
     ]
     
@@ -483,8 +534,7 @@ def write_profile(tsx_paths, archive_path, remote, dest_path, temp_dir, args):
     for log_dir in tsx_paths['logs']:
         source(log_dir, f"logs/{log_dir.name}", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
     for d, dest in tsx_paths.get('kstars', []):
-        source(d, f"kstars/{dest}", [f"filter = {_toml_list(ALWAYS_FILTER)}",
-                                      f"exclude = {_toml_list(KSTARS_EXCLUDES)}"])
+        source(d, f"kstars/{dest}", [f"filter = {_toml_list(ALWAYS_FILTER)}"])
     if archive_path:
         source(archive_path, f"snapshots/{archive_path.name}")
     profile = temp_dir / "observatory-profile.toml"
@@ -510,60 +560,22 @@ def run_rsync_commander(cmd, profile, dry_run=False):
 
 
 def preview_archive(tsx_paths):
-    """Preview the files and sizes that will be included in the settings archive."""
-    logger.info("--- Archive Preview (TSX Configs) ---")
-    
-    exclude_paths = []
-    if tsx_paths['imager']: exclude_paths.append(tsx_paths['imager'].resolve())
-    if tsx_paths['guider']: exclude_paths.append(tsx_paths['guider'].resolve())
-    
-    if not tsx_paths['root'].exists():
-        logger.error(f"Root path does not exist: {tsx_paths['root']}")
-        sys.exit(1)
-        
-    root_path = tsx_paths['root'].resolve()
-    total_size = 0
-    file_list = []
-    
-    for dirpath, dirnames, filenames in os.walk(root_path):
-        current_dir = Path(dirpath).resolve()
-        
-        # Check if current_dir is excluded or inside an excluded dir
-        is_excluded = False
-        for ex in exclude_paths:
-            if current_dir == ex or ex in current_dir.parents:
-                is_excluded = True
-                break
-                
-        if is_excluded:
-            # Skip traversing this excluded directory
-            dirnames[:] = []
-            continue
-            
-        for f in filenames:
-            if f.lower().endswith(('.fit', '.fits')):
-                continue
-            f_path = current_dir / f
-            if f_path.is_file() and not f_path.is_symlink():
-                size = f_path.stat().st_size
-                total_size += size
-                try:
-                    rel_path = f_path.relative_to(root_path)
-                except ValueError:
-                    rel_path = f_path
-                file_list.append((str(rel_path), size))
-                
-    # Sort by size descending
-    file_list.sort(key=lambda x: x[1], reverse=True)
-    
-    logger.info(f"Total files to be archived from config: {len(file_list)}")
-    logger.info(f"Total size: {total_size / (1024*1024):.2f} MB")
-    
-    if file_list:
+    """Preview the files and sizes that will go into the config snapshot."""
+    logger.info("--- Config Snapshot Preview ---")
+    entries = [(arc, p.stat().st_size) for p, arc in snapshot_entries(tsx_paths)]
+    groups = {}
+    for arc, size in entries:
+        top = "/".join(arc.split("/")[:2]) if arc.startswith(("kstars/", "ekos/")) else arc.split("/")[0]
+        n, t = groups.get(top, (0, 0))
+        groups[top] = (n + 1, t + size)
+    for top, (n, t) in sorted(groups.items()):
+        logger.info(f"  {t / (1024*1024):>8.2f} MiB  {n:>5} files  {top}")
+    total = sum(size for _, size in entries)
+    logger.info(f"Total: {len(entries)} files, {total / (1024*1024):.2f} MiB before compression")
+    if entries:
         logger.info("Top 20 largest files:")
-        for path, size in file_list[:20]:
-            logger.info(f"  {size / (1024*1024):>7.2f} MB - {path}")
-            
+        for arc, size in sorted(entries, key=lambda x: x[1], reverse=True)[:20]:
+            logger.info(f"  {size / (1024*1024):>7.2f} MiB - {arc}")
     sys.exit(0)
 
 def main():
@@ -586,8 +598,12 @@ def main():
     parser.add_argument("--dry-run", action="store_true",
                         help="build the archive and list what would be sent, transfer nothing (rsync-commander)")
     parser.add_argument("--ekos-dir", action="append", metavar="DIR",
-                        help="KStars/Ekos folder to back up to ekos/<path relative to home>; repeatable, "
-                             f"replaces the defaults ({', '.join(EKOS_DEFAULT_DIRS)}, each if it exists)")
+                        help="Ekos capture folder, synced verbatim to ekos/<path relative to home>; "
+                             f"repeatable, replaces the default ({', '.join(EKOS_DEFAULT_DIRS)})")
+    parser.add_argument("--ekos-config-dir", action="append", metavar="DIR",
+                        help="Ekos config folder (sequences, scheduler jobs), put in every config "
+                             "snapshot as ekos/<path relative to home>; repeatable, replaces the "
+                             f"default ({', '.join(EKOS_CONFIG_DEFAULT_DIRS)})")
 
     args = parser.parse_args()
     
@@ -609,6 +625,7 @@ def main():
     
     tsx_paths = find_tsx_directories()
     tsx_paths['ekos'] = find_ekos_directories(args.ekos_dir)
+    tsx_paths['ekos_config'] = find_ekos_directories(args.ekos_config_dir, EKOS_CONFIG_DEFAULT_DIRS)
 
     if args.detect_paths:
         logger.info("--- Path Detection Results ---")
@@ -616,8 +633,10 @@ def main():
         logger.info(f"Imager: {tsx_paths['imager']}")
         logger.info(f"Guider: {tsx_paths['guider']}")
         logger.info(f"Calibration library: {tsx_paths['calibration']}")
-        logger.info(f"Ekos:   {', '.join(str(p) for p in tsx_paths['ekos']) if tsx_paths['ekos'] else 'None'}")
-        logger.info(f"KStars: {', '.join(f'{p} -> kstars/{d}' for p, d in tsx_paths['kstars']) or 'None'}")
+        logger.info(f"Ekos captures: {', '.join(str(p) for p in tsx_paths['ekos']) or 'None'}")
+        logger.info(f"Ekos config (snapshot): {', '.join(str(p) for p in tsx_paths['ekos_config']) or 'None'}")
+        logger.info(f"KStars (synced): {', '.join(f'{p} -> kstars/{d}' for p, d in tsx_paths['kstars']) or 'None'}")
+        logger.info(f"KStars (snapshot): {', '.join(str(p) for p, _ in tsx_paths['kstars_config']) or 'None'}")
         logger.info(f"Logs:   {', '.join(str(p) for p in tsx_paths['logs']) if tsx_paths['logs'] else 'None'}")
         
         if not tsx_paths['imager'] or not tsx_paths['guider']:
